@@ -11,6 +11,7 @@ import (
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
 	"github.com/jhump/protoreflect/grpcreflect"
+	"go.bug.st/serial"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
@@ -117,8 +118,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  --grpc-ip      Starlink antenna IP address (default: 192.168.100.1)\n")
 		fmt.Fprintf(os.Stderr, "  --grpc-port    Starlink antenna gRPC port (default: 9200)\n\n")
 		fmt.Fprintf(os.Stderr, "Flight controller network parameters (NMEA destination):\n")
-		fmt.Fprintf(os.Stderr, "  --ip           Destination UDP IP address (default: 127.0.0.1)\n")
-		fmt.Fprintf(os.Stderr, "  --port         Destination UDP port (default: 25100)\n\n")
+		fmt.Fprintf(os.Stderr, "  --ip           Destination UDP IP address\n")
+		fmt.Fprintf(os.Stderr, "  --port         Destination UDP port\n\n")
+		fmt.Fprintf(os.Stderr, "Serial port parameters (NMEA destination):\n")
+		fmt.Fprintf(os.Stderr, "  --serial-port  Serial port device (e.g. COM3 or /dev/ttyUSB0)\n")
+		fmt.Fprintf(os.Stderr, "  --baud         Serial port baud rate (default: 115200)\n\n")
 		fmt.Fprintf(os.Stderr, "Diagnostic parameters:\n")
 		fmt.Fprintf(os.Stderr, "  --info         Output device hardware info (get_device_info)\n")
 		fmt.Fprintf(os.Stderr, "  --location     Output exact coordinates once (get_location)\n")
@@ -129,8 +133,10 @@ func main() {
 	// Read command line arguments
 	grpcIpPtr := flag.String("grpc-ip", "192.168.100.1", "")
 	grpcPortPtr := flag.Int("grpc-port", 9200, "")
-	ipPtr := flag.String("ip", "127.0.0.1", "")
-	portPtr := flag.Int("port", 25100, "")
+	ipPtr := flag.String("ip", "", "")
+	portPtr := flag.Int("port", 0, "")
+	serialPortPtr := flag.String("serial-port", "", "")
+	baudPtr := flag.Int("baud", 115200, "")
 
 	infoPtr := flag.Bool("info", false, "")
 	locationPtr := flag.Bool("location", false, "")
@@ -171,22 +177,51 @@ func main() {
 
 	// Prepare for continuous transmission
 	methodDesc := serviceDesc.FindMethodByName("Handle")
-	targetAddr := fmt.Sprintf("%s:%d", *ipPtr, *portPtr)
 	
-	addr, err := net.ResolveUDPAddr("udp", targetAddr)
-	if err != nil {
-		fmt.Printf("Invalid destination UDP address: %v\n", err)
+	var connUDP *net.UDPConn
+	if *ipPtr != "" && *portPtr != 0 {
+		targetAddr := fmt.Sprintf("%s:%d", *ipPtr, *portPtr)
+		addr, err := net.ResolveUDPAddr("udp", targetAddr)
+		if err != nil {
+			fmt.Printf("Invalid destination UDP address: %v\n", err)
+			return
+		}
+		connUDP, err = net.DialUDP("udp", nil, addr)
+		if err != nil {
+			fmt.Println("Error opening UDP socket:", err)
+			return
+		}
+		defer connUDP.Close()
+	}
+
+	var serialPort serial.Port
+	if *serialPortPtr != "" {
+		mode := &serial.Mode{
+			BaudRate: *baudPtr,
+		}
+		var err error
+		serialPort, err = serial.Open(*serialPortPtr, mode)
+		if err != nil {
+			fmt.Printf("Error opening serial port %s: %v\n", *serialPortPtr, err)
+			return
+		}
+		defer serialPort.Close()
+	}
+
+	if connUDP == nil && serialPort == nil {
+		fmt.Println("Error: No destination specified (--ip/--port or --serial-port required)")
 		return
 	}
-	connUDP, err := net.DialUDP("udp", nil, addr)
-	if err != nil {
-		fmt.Println("Error opening UDP socket:", err)
-		return
-	}
-	defer connUDP.Close()
 
 	if *verbosePtr {
-		fmt.Printf("NMEA GPS data transmission started.\nSource: %s -> Destination: %s\n", grpcAddr, targetAddr)
+		dest := ""
+		if *ipPtr != "" {
+			dest += fmt.Sprintf("UDP:%s:%d ", *ipPtr, *portPtr)
+		}
+		if *serialPortPtr != "" {
+			dest += fmt.Sprintf("Serial:%s ", *serialPortPtr)
+		}
+		fmt.Printf("NMEA GPS data transmission started.\nSource: %s -> Destination: %s\n", grpcAddr, dest)
 	}
 
 	// Main loop for polling and sending
@@ -282,15 +317,21 @@ func main() {
 					gsaBody := fmt.Sprintf("GNGSA,A,%s,,,,,,,,,,,,%s,%s,%s", gsaFix, pdop, hdop, vdop)
 					gsaSentence := fmt.Sprintf("$%s*%s\r\n", gsaBody, calculateNmeaChecksum(gsaBody))
 
-					// 4.5. Send packets over the network
-					connUDP.Write([]byte(ggaSentence))
-					connUDP.Write([]byte(rmcSentence))
-					connUDP.Write([]byte(gsaSentence))
+					// 4.5. Send packets
+					sentences := []string{ggaSentence, rmcSentence, gsaSentence}
+					for _, s := range sentences {
+						if connUDP != nil {
+							connUDP.Write([]byte(s))
+						}
+						if serialPort != nil {
+							serialPort.Write([]byte(s))
+						}
+					}
 
 					if *verbosePtr {
-						fmt.Print(ggaSentence)
-						fmt.Print(rmcSentence)
-						fmt.Print(gsaSentence)
+						for _, s := range sentences {
+							fmt.Print(s)
+						}
 					}
 				}
 			}
